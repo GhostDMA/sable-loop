@@ -74,7 +74,7 @@ def game_manifest_url():
     return MANIFEST_URL
 
 
-APP_VERSION = '1.0.2'
+APP_VERSION = '1.0.3'
 
 
 def windows_animations_enabled():
@@ -1186,41 +1186,6 @@ def terminate_worker(events):
             process.terminate()
 
 
-class InputMapper:
-    def __init__(self):
-        self.direction = None
-        self.next_repeat = 0
-        self.fast = False
-
-    def feed(self, event, now):
-        if event['type'] == 'button':
-            button = event['button']
-            if button in ('a', 'b'):
-                return [] if event['down'] else [{'a': 'accept', 'b': 'back'}[button]]
-            if event['down']:
-                action = {'start': 'menu', 'x': 'cancel'}.get(button)
-                return [action] if action else []
-        if event['type'] == 'axis':
-            x, y = event['x'], event['y']
-            magnitude = (x*x + y*y) ** .5
-            if magnitude < (.25 if self.direction else .35):
-                self.direction = None
-            elif magnitude >= .35:
-                direction = ('right' if x > 0 else 'left') if abs(x) > abs(y) else ('down' if y > 0 else 'up')
-                self.fast = magnitude > .85
-                if direction != self.direction:
-                    self.direction = direction
-                    self.next_repeat = now + .4
-                    return [direction]
-        return []
-
-    def tick(self, now):
-        if self.direction and now >= self.next_repeat:
-            self.next_repeat = now + (.07 if self.fast else .12)
-            return [self.direction]
-        return []
-
-
 def resolve_folder(primary, fallback, probe):
     try:
         probe(primary)
@@ -1630,10 +1595,7 @@ class LauncherUI:
         self._game_progress_pct = 0
         self.game_completion_until = None
         self.events = ProgressEvents()
-        self.mapper = InputMapper()
-        self.controllers = {}
         self.operation = None
-        self.axis = [0.0, 0.0]
         self.running = True
         self.last_error = ''
         self.tool_update_available = False
@@ -1832,9 +1794,6 @@ class LauncherUI:
 
     def _external_game_started(self, exe):
         if self._own_game_process is None and self.operation in (None, 'check') and self.state in (State.READY, State.UPDATE_AVAILABLE):
-            if hasattr(self, 'close_controllers'):
-                try: self.close_controllers()
-                except Exception: pass
             self._external_game_exe = exe
             self._external_game_folder = self._watch_folder or self.folder
             self.state = State.PLAYING
@@ -1886,8 +1845,6 @@ class LauncherUI:
         choice = buttons[self.focus]
         if choice == 'Play':
             try:
-                if hasattr(self, 'close_controllers'):
-                    self.close_controllers()
                 target = game_play_target(self.folder)
                 if target is None:
                     raise OSError('The game could not be found. Install it again from the launcher.')
@@ -1904,8 +1861,6 @@ class LauncherUI:
                     self.events.publish('game_done', None)
                 threading.Thread(target=wait_game, daemon=True).start()
             except OSError as exc:
-                if hasattr(self, 'open_controllers'):
-                    self.open_controllers()
                 self.last_error = str(exc)
                 self.set_screen('error')
         elif choice == 'Quit game': self._quit_game()
@@ -1998,7 +1953,7 @@ class LauncherUI:
                 self.set_screen('error')
 
     def pointer(self, x, y, click=False):
-        """Track hover separately; only a click moves keyboard/controller focus."""
+        """Track hover separately; only a click moves keyboard focus."""
         self.quit_hover = False
         button = getattr(self, 'quit_button', None)
         if button is not None:
@@ -2028,7 +1983,7 @@ class LauncherUI:
         elif action == 'down': self.focus = min(len(self.buttons()) - 1, self.focus + 1)
         elif action == 'accept': self.activate()
         elif action == 'menu' and self.screen != 'progress': self.set_screen('main' if self.screen == 'settings' else 'settings')
-        elif action in ('back', 'cancel'):
+        elif action == 'back':
             if self.screen == 'progress' and self.operation != 'tool': terminate_worker(self.events)
             elif self.screen != 'main': self.set_screen('main')
 
@@ -2285,7 +2240,7 @@ class LauncherUI:
         self.draw_rows(p, rows, x, top + h + 24, w, 48, 8, dt, first, quiet=True)
         p.circle(x + 5, 626 + p.height('caption') // 2, 4, self.status_tone())
         p.text('caption', self.status, x + 18, 626, INK_DIM, max_width=700)
-        self.draw_hints(p, [('A / ENTER', 'Select'), ('START / F1', 'Settings')])
+        self.draw_hints(p, [('ENTER', 'Select'), ('F1', 'Settings')])
         p.text('caption', f'{GAME_NAME} v' + APP_VERSION, CANVAS[0] - MARGIN, 674, INK_FAINT, align='right')
 
     def draw_progress(self, p, dt):
@@ -2340,7 +2295,7 @@ class LauncherUI:
         buttons = self.buttons()
         if buttons:
             self.draw_rows(p, buttons, x, 464, 216, 48, 8, dt, quiet=True)
-            self.draw_hints(p, [('A / ENTER', 'Select'), ('B / ESC', 'Cancel')])
+            self.draw_hints(p, [('ENTER', 'Select'), ('ESC', 'Cancel')])
         else:
             self.draw_hints(p, [])
 
@@ -2401,7 +2356,7 @@ class LauncherUI:
         if self.screen in ('settings', 'folder') and self.status:
             p.circle(x + 5, 630 + p.height('caption') // 2, 4, self.status_tone())
             p.text('caption', self.status, x + 18, 630, INK_DIM, max_width=w - 18)
-        self.draw_hints(p, [('A / ENTER', 'Select'), ('B / ESC', 'Back')])
+        self.draw_hints(p, [('ENTER', 'Select'), ('ESC', 'Back')])
 
     def render(self, p, dt):
         self.hits = []
@@ -2471,14 +2426,12 @@ class LauncherUI:
         import sdl2 as s
         import sdl2.sdlttf as ttf
         enable_dpi_awareness()
-        s.SDL_SetHint(b'SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS', b'0')
-        s.SDL_SetHint(b'SDL_GAMECONTROLLER_USE_BUTTON_LABELS', b'1')
         try:
             s.SDL_SetHint(b'SDL_WINDOWS_DPI_AWARENESS', b'permonitorv2')
             s.SDL_SetHint(b'SDL_WINDOWS_DPI_SCALING', b'1')
         except Exception:
             pass
-        if s.SDL_Init(s.SDL_INIT_VIDEO | s.SDL_INIT_GAMECONTROLLER) != 0: raise RuntimeError(s.SDL_GetError().decode())
+        if s.SDL_Init(s.SDL_INIT_VIDEO) != 0: raise RuntimeError(s.SDL_GetError().decode())
         if _test_gui_install_enabled() and not screenshot:
             log_message('Test GUI: SDL initialized')
         if ttf.TTF_Init() != 0: raise RuntimeError('SDL_ttf initialization failed')
@@ -2511,24 +2464,6 @@ class LauncherUI:
         window_controls = SDLWindowControls(window)
         if _test_gui_install_enabled() and not screenshot:
             log_message('Test GUI: SDL renderer initialized')
-        def close_pads():
-            for pad in self.controllers.values():
-                s.SDL_GameControllerClose(pad)
-            self.controllers.clear()
-        self.close_controllers = close_pads
-        def open_pads():
-            if self.state == State.PLAYING:
-                return
-            for i in range(s.SDL_NumJoysticks()):
-                if s.SDL_IsGameController(i):
-                    p = s.SDL_GameControllerOpen(i)
-                    if p:
-                        joystick = s.SDL_GameControllerGetJoystick(p)
-                        ident = s.SDL_JoystickInstanceID(joystick)
-                        if ident in self.controllers: s.SDL_GameControllerClose(p)
-                        else: self.controllers[ident] = p
-        self.open_controllers = open_pads
-        open_pads()
         event = s.SDL_Event()
         scenes = iter(self.screenshot_scenes()) if screenshot else None
         scene_name = None
@@ -2547,7 +2482,6 @@ class LauncherUI:
             log_message(f'Test GUI progress: state={last_test_progress[0]} pct={last_test_progress[1]}')
         try:
             while self.running:
-                was_playing = self.state == State.PLAYING
                 self.drain()
                 if not screenshot and self._watch_should_poll():
                     watch = self._game_watch()
@@ -2567,10 +2501,6 @@ class LauncherUI:
                 if test_install and self.operation is None and (registration is None or not registration.is_alive()):
                     log_message(f'Test GUI: installation finished, state={self.state}, error={self.last_error}')
                     self.running = False
-                if was_playing and self.state != State.PLAYING:
-                    open_pads()
-                now = time.monotonic()
-                for action in self.mapper.tick(now): self.action(action)
                 while s.SDL_PollEvent(ctypes.byref(event)):
                     typ = event.type
                     if typ == s.SDL_QUIT:
@@ -2580,23 +2510,6 @@ class LauncherUI:
                             self._window_control.observe('minimized')
                         elif event.window.event in (s.SDL_WINDOWEVENT_RESTORED, s.SDL_WINDOWEVENT_MAXIMIZED):
                             self._on_window_restored()
-                    elif typ == s.SDL_CONTROLLERDEVICEADDED: open_pads()
-                    elif typ == s.SDL_CONTROLLERDEVICEREMOVED:
-                        pad = self.controllers.pop(event.cdevice.which, None)
-                        if pad: s.SDL_GameControllerClose(pad)
-                    elif typ in (s.SDL_CONTROLLERBUTTONDOWN, s.SDL_CONTROLLERBUTTONUP):
-                        if not (s.SDL_GetWindowFlags(window) & s.SDL_WINDOW_INPUT_FOCUS):
-                            continue
-                        button = {s.SDL_CONTROLLER_BUTTON_A:'a', s.SDL_CONTROLLER_BUTTON_B:'b', s.SDL_CONTROLLER_BUTTON_START:'start', s.SDL_CONTROLLER_BUTTON_X:'x'}.get(event.cbutton.button)
-                        direction = {s.SDL_CONTROLLER_BUTTON_DPAD_UP:'up', s.SDL_CONTROLLER_BUTTON_DPAD_DOWN:'down', s.SDL_CONTROLLER_BUTTON_DPAD_LEFT:'left', s.SDL_CONTROLLER_BUTTON_DPAD_RIGHT:'right'}.get(event.cbutton.button)
-                        if direction and typ == s.SDL_CONTROLLERBUTTONDOWN: self.action(direction)
-                        if button:
-                            for action in self.mapper.feed({'type':'button','button':button,'down':typ == s.SDL_CONTROLLERBUTTONDOWN}, now): self.action(action)
-                    elif typ == s.SDL_CONTROLLERAXISMOTION and event.caxis.axis in (0, 1):
-                        if not (s.SDL_GetWindowFlags(window) & s.SDL_WINDOW_INPUT_FOCUS):
-                            continue
-                        self.axis[event.caxis.axis] = max(-1, event.caxis.value / 32767)
-                        for action in self.mapper.feed({'type':'axis','x':self.axis[0],'y':self.axis[1]}, now): self.action(action)
                     elif typ == s.SDL_KEYDOWN and not event.key.repeat:
                         action = {s.SDLK_UP:'up',s.SDLK_w:'up',s.SDLK_DOWN:'down',s.SDLK_s:'down',s.SDLK_LEFT:'left',s.SDLK_a:'left',s.SDLK_RIGHT:'right',s.SDLK_d:'right',s.SDLK_RETURN:'accept',s.SDLK_SPACE:'accept',s.SDLK_ESCAPE:'back',s.SDLK_BACKSPACE:'back',s.SDLK_F1:'menu',s.SDLK_TAB:'menu'}.get(event.key.keysym.sym)
                         if action: self.action(action)
@@ -2634,7 +2547,6 @@ class LauncherUI:
                 present_frame(s, renderer, flags)
         finally:
             if self.screen == 'progress' and self.operation != 'tool': terminate_worker(self.events)
-            for pad in self.controllers.values(): s.SDL_GameControllerClose(pad)
             painter.close(); s.SDL_DestroyRenderer(renderer); s.SDL_DestroyWindow(window); ttf.TTF_Quit(); s.SDL_Quit()
 
 
